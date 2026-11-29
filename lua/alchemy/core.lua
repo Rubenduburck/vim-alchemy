@@ -1,213 +1,133 @@
--- Core module for the new alchemy plugin
--- Handles text selection, CLI communication, and result processing
-
+-- Core CLI bridge (always passes input via stdin) & buffer selection helpers.
 local M = {}
 
 local Config = require("alchemy.config")
 
-local VISUAL_MODES = {
-	["v"] = true,
-	["V"] = true,
-	["\22"] = true,
-}
-
-local function is_visual_mode(mode)
-	return VISUAL_MODES[mode] or false
-end
-
-local function get_visual_marks()
-	local start_pos = vim.fn.getpos("'<")
-	local end_pos = vim.fn.getpos("'>")
-
-	local start_line, start_col = start_pos[2], start_pos[3]
-	local end_line, end_col = end_pos[2], end_pos[3]
-
-	if start_line == 0 and end_line == 0 then
-		return nil
-	end
-
-	if start_line == end_line and start_col == end_col then
-		return nil
-	end
-
-	if start_line > end_line or (start_line == end_line and start_col > end_col) then
-		start_line, end_line = end_line, start_line
-		start_col, end_col = end_col, start_col
-	end
-
-	return {
-		start_line = start_line,
-		start_col = start_col,
-		end_line = end_line,
-		end_col = end_col,
-	}
-end
-
-local function cursor_within_marks(range, mode)
-	if not range then
-		return false
-	end
-
-	local cursor = vim.api.nvim_win_get_cursor(0)
-	local cursor_line = cursor[1]
-	local cursor_col = cursor[2] + 1 -- convert to 1-based
-
-	if cursor_line < range.start_line or cursor_line > range.end_line then
-		return false
-	end
-
-	if mode == "V" then
-		return true
-	end
-
-	if cursor_line == range.start_line and cursor_col < range.start_col then
-		return false
-	end
-
-	local effective_end_col = range.end_col
-	if vim.o.selection ~= "inclusive" and effective_end_col > range.start_col then
-		effective_end_col = effective_end_col - 1
-	end
-
-	if cursor_line == range.end_line and cursor_col > effective_end_col then
-		return false
-	end
-
-	return true
-end
+local VISUAL_MODES = { ["v"] = true, ["V"] = true, ["\22"] = true }
 
 local function exit_visual_mode()
 	local esc = vim.api.nvim_replace_termcodes("<Esc>", true, false, true)
 	vim.api.nvim_feedkeys(esc, "nx", false)
 end
 
--- Get text under cursor or visual selection
-function M.get_text_selection()
+--- Extract the current visual selection (if in visual mode) or WORD under cursor.
+function M.get_selection()
 	local mode = vim.fn.mode()
-
-	if is_visual_mode(mode) then
-		local selection = M.get_visual_selection({ mode = mode })
+	if VISUAL_MODES[mode] then
 		exit_visual_mode()
-		return selection
+		return M.get_visual_selection(mode)
 	end
 
-	local last_visual_mode = vim.fn.visualmode()
-	if is_visual_mode(last_visual_mode) then
-		local marks = get_visual_marks()
-		if cursor_within_marks(marks, last_visual_mode) then
-			exit_visual_mode()
-			return M.get_visual_selection({ mode = last_visual_mode, marks = marks })
+	-- If invoked from command-line range (`:'<,'>Alch...`), check visual marks
+	local start_pos = vim.fn.getpos("'<")
+	local end_pos = vim.fn.getpos("'>")
+	local last_mode = vim.fn.visualmode()
+	if VISUAL_MODES[last_mode] and start_pos[2] > 0 and end_pos[2] > 0 then
+		local cur = vim.api.nvim_win_get_cursor(0)
+		local row = cur[1]
+		if row >= math.min(start_pos[2], end_pos[2]) and row <= math.max(start_pos[2], end_pos[2]) then
+			-- Only treat as visual selection if user actually used a range (start != end or V-mode)
+			if last_mode == "V" or start_pos[2] ~= end_pos[2] or start_pos[3] ~= end_pos[3] then
+				return M.get_visual_selection(last_mode)
+			end
 		end
 	end
 
 	return M.get_word_under_cursor()
 end
 
--- Get visual selection (existing implementation)
+function M.get_visual_selection(vmode)
+	local s = vim.fn.getpos("'<")
+	local e = vim.fn.getpos("'>")
+	local s_line, s_col = s[2], s[3]
+	local e_line, e_col = e[2], e[3]
 
-local function sanitize_marks(marks)
-	if marks then
-		return marks.start_line, marks.start_col, marks.end_line, marks.end_col
+	if s_line == 0 or e_line == 0 then
+		return { text = "" }
 	end
-	local start_pos = vim.fn.getpos("'<")
-	local end_pos = vim.fn.getpos("'>")
-	return start_pos[2], start_pos[3], end_pos[2], end_pos[3]
-end
-
-function M.get_visual_selection(opts)
-	ops = opts or {}
-	local line_start, column_start, line_end, column_end = sanitize_marks(opts.marks)
-
-	if not line_start or line_start == 0 or not line_end or line_end == 0 then
-		return {
-			text = "",
-			start_line = nil,
-			start_col = nil,
-			end_line = nil,
-			end_col = nil,
-		}
+	if s_line > e_line or (s_line == e_line and s_col > e_col) then
+		s_line, e_line = e_line, s_line
+		s_col, e_col = e_col, s_col
 	end
 
-	local lines = vim.fn.getline(line_start, line_end)
-
-	if type(lines) == "string" then
-		lines = { lines }
-	end
-
+	local lines = vim.api.nvim_buf_get_lines(0, s_line - 1, e_line, false)
 	if #lines == 0 then
-		return {
-			text = "",
-			start_line = nil,
-			start_col = nil,
-			end_line = nil,
-			end_col = nil,
-		}
+		return { text = "" }
 	end
 
-	local last_line_length = #lines[#lines]
-	column_end = math.min(column_end, last_line_length)
-
-	if #lines > 0 then
-		lines[#lines] = lines[#lines]:sub(1, column_end - (vim.o.selection == "inclusive" and 0 or 1))
-		lines[1] = lines[1]:sub(column_start)
+	if vmode == "V" then
+		s_col = 1
+		e_col = #lines[#lines]
+	else
+		e_col = math.min(e_col, #lines[#lines])
+		if vim.o.selection ~= "inclusive" and e_col > s_col then
+			e_col = e_col - 1
+		end
+		if #lines == 1 then
+			lines[1] = lines[1]:sub(s_col, e_col)
+		else
+			lines[1] = lines[1]:sub(s_col)
+			lines[#lines] = lines[#lines]:sub(1, e_col)
+		end
 	end
 
 	return {
+		bufnr = vim.api.nvim_get_current_buf(),
 		text = table.concat(lines, "\n"),
-		start_line = line_start - 1,
-		start_col = column_start - 1,
-		end_line = line_end - 1,
-		end_col = column_end,
+		start_line = s_line - 1,
+		start_col = s_col - 1,
+		end_line = e_line - 1,
+		end_col = e_col,
 	}
 end
 
--- Get WORD under cursor
 function M.get_word_under_cursor()
-	local cursor_pos = vim.api.nvim_win_get_cursor(0)
+	local cursor = vim.api.nvim_win_get_cursor(0)
+	local row = cursor[1] - 1
+	local col = cursor[2]
 	local line = vim.api.nvim_get_current_line()
-	local col = cursor_pos[2]
 
-	-- Find start and end of WORD (non-whitespace sequence)
-	local start_col = col
-	local end_col = col
-
-	-- Find start of word (move backwards)
-	while start_col > 0 and line:sub(start_col, start_col):match("%S") do
-		start_col = start_col - 1
-	end
-	start_col = start_col + 1 -- Move to first non-whitespace char
-
-	-- Find end of word (move forwards)
-	while end_col <= #line and line:sub(end_col + 1, end_col + 1):match("%S") do
-		end_col = end_col + 1
+	if #line == 0 then
+		return { text = "" }
 	end
 
-	local word = line:sub(start_col, end_col)
+	local s = col + 1
+	local e = col + 1
+	while s > 1 and line:sub(s - 1, s - 1):match("%S") do
+		s = s - 1
+	end
+	while e < #line and line:sub(e + 1, e + 1):match("%S") do
+		e = e + 1
+	end
+
+	-- Strip matching surrounding quotes (`"..."` or `'...'`) so cursor on `"0x1234"` converts cleanly
+	local word = line:sub(s, e)
+	if #word >= 2 then
+		local first, last = word:sub(1, 1), word:sub(-1)
+		if (first == '"' and last == '"') or (first == "'" and last == "'") then
+			s = s + 1
+			e = e - 1
+			word = line:sub(s, e)
+		end
+	end
 
 	return {
+		bufnr = vim.api.nvim_get_current_buf(),
 		text = word,
-		start_line = cursor_pos[1] - 1,
-		start_col = start_col - 1,
-		end_line = cursor_pos[1] - 1,
-		end_col = end_col,
+		start_line = row,
+		start_col = s - 1,
+		end_line = row,
+		end_col = e,
 	}
 end
 
--- Replace selection or word with new text
-function M.replace_text(selection, new_text)
-	local bufnr = vim.api.nvim_get_current_buf()
+function M.replace(selection, new_text)
+	local bufnr = selection.bufnr or vim.api.nvim_get_current_buf()
 	local lines = vim.split(new_text, "\n", { plain = true })
-
-	if
-		selection.start_line == nil
-		or selection.start_col == nil
-		or selection.end_line == nil
-		or selection.end_col == nil
-	then
+	if selection.start_line == nil then
 		vim.api.nvim_put(lines, "c", true, true)
 		return
 	end
-
 	vim.api.nvim_buf_set_text(
 		bufnr,
 		selection.start_line,
@@ -218,101 +138,93 @@ function M.replace_text(selection, new_text)
 	)
 end
 
--- Execute CLI command and parse response (JSON for classify, plain text for convert)
-function M.execute_cli(cmd_args, expect_json)
-	expect_json = expect_json == nil and true or expect_json -- Default to true
+--- Execute `alchemy` passing optional `stdin_text` over stdin (safe for `-42`, multiline, quotes).
+function M.run(args, stdin_text, expect_json)
+	local cmd = { Config.bin() }
+	vim.list_extend(cmd, args)
 
-	-- Build the command - alchemy binary + all arguments
-	local cmd = { Config.options.cli.bin or "alchemy" }
-	vim.list_extend(cmd, cmd_args)
-	
-	local result = vim.fn.systemlist(cmd)
-	local output = table.concat(result, "\n")
+	local stdout, stderr, code
+	if vim.system then
+		local res = vim.system(cmd, { stdin = stdin_text, text = true }):wait()
+		stdout = res.stdout or ""
+		stderr = res.stderr or ""
+		code = res.code
+	else
+		stdout = vim.fn.system(cmd, stdin_text or "")
+		stderr = stdout
+		code = vim.v.shell_error
+	end
 
-	if vim.v.shell_error ~= 0 then
-		if output:match("command not found") or output:match("No such file") then
-			error("alchemy binary not found. Please run 'make install' in the plugin directory.")
-		else
-			error("CLI command failed: " .. output)
-		end
+	-- Trim single trailing newline emitted by CLI
+	stdout = stdout:gsub("\r?\n$", "")
+
+	if code ~= 0 then
+		local msg = vim.trim(stderr ~= "" and stderr or stdout)
+		error(msg ~= "" and msg or ("alchemy exited with code " .. tostring(code)), 0)
 	end
 
 	if expect_json then
-		local ok, parsed = pcall(vim.json.decode, output)
+		local ok, decoded = pcall(vim.json.decode, stdout)
 		if not ok then
-			error("Failed to parse CLI response: " .. output)
+			error("failed to parse alchemy JSON: " .. stdout, 0)
 		end
-		return parsed
-	else
-		return output
+		return decoded
 	end
+
+	return stdout
 end
 
--- Classify text and return all classifications
 function M.classify(text)
-	local args = { "-l", "classify", text }
-	return M.execute_cli(args)
+	return M.run({ "--json", "classify" }, text, true)
 end
 
--- Convert with explicit input/output encodings
-function M.convert(text, input_encoding, output_encoding)
-	local args = { "convert", "-o", output_encoding }
-
-	if input_encoding then
-		table.insert(args, "-i")
-		table.insert(args, input_encoding)
+function M.convert(text, to, from)
+	local args = { "convert", "--to", to }
+	if from then
+		table.insert(args, "--from")
+		table.insert(args, from)
 	end
-
-	table.insert(args, text)
-
-	-- When both input and output encodings are specified, the CLI returns plain text
-	-- Otherwise it might return JSON, so we try plain text first
-	local ok, result = pcall(M.execute_cli, args, false)
-	if ok and result and result ~= "" then
-		return result
-	end
-	
-	-- If plain text failed, try JSON format
-	ok, result = pcall(M.execute_cli, args, true)
-	if ok and type(result) == "table" then
-		-- Extract the converted value from JSON
-		for _, conversions in pairs(result) do
-			if conversions[output_encoding] then
-				return conversions[output_encoding].output
-			end
-		end
-	end
-	
-	error("No conversion result found")
+	return M.run(args, text, false)
 end
 
--- Auto-classify and convert (no input encoding specified)
-function M.classify_and_convert(text, output_encoding)
-	-- Try simple conversion first (should auto-classify)
-	local simple_args = { "convert", "-o", output_encoding, text }
-	local ok, result = pcall(M.execute_cli, simple_args, false)
-	
-	if ok and result and result ~= "" then
-		return result
+function M.convert_many(text, targets, from)
+	local args = { "--json", "convert", "--to", table.concat(targets, ",") }
+	if from then
+		table.insert(args, "--from")
+		table.insert(args, from)
 	end
-	
-	-- If simple conversion failed, try with JSON format to get all classifications
-	local json_args = { "-l", "convert", "-o", output_encoding, text }
-	ok, result = pcall(M.execute_cli, json_args, true)
-	
-	if ok and type(result) == "table" then
-		-- Find the best conversion result from the JSON response
-		for _, conversions in pairs(result) do
-			if conversions[output_encoding] and conversions[output_encoding].output then
-				local output = conversions[output_encoding].output
-				if output ~= "" then
-					return output
-				end
-			end
-		end
+	return M.run(args, text, true)
+end
+
+function M.hash(text, algorithm, from)
+	local args = { "hash", algorithm }
+	if from then
+		table.insert(args, "--from")
+		table.insert(args, from)
 	end
-	
-	error("No valid conversion result found")
+	return M.run(args, text, false)
+end
+
+function M.hash_many(text, algorithms, from)
+	local args = { "--json", "hash", table.concat(algorithms, ",") }
+	if from then
+		table.insert(args, "--from")
+		table.insert(args, from)
+	end
+	return M.run(args, text, true)
+end
+
+function M.pipe(text, pipeline, from, to)
+	local args = { "pipe", pipeline }
+	if from then
+		table.insert(args, "--from")
+		table.insert(args, from)
+	end
+	if to then
+		table.insert(args, "--to")
+		table.insert(args, to)
+	end
+	return M.run(args, text, false)
 end
 
 return M
